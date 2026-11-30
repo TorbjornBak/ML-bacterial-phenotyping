@@ -3,10 +3,12 @@
 # Usage: bash shell_scripts/submit_reviewer_096.sh [five-phenotype-config.json]
 # Resume: REVIEWER_RESUME=/path/to/primary_096.XXXXXX bash shell_scripts/submit_reviewer_096.sh
 # Resuming reuses the frozen config and splits, and skips completed conditions.
+# Set REVIEWER_MAX_RUNNING to change how many tasks run at once (default 10).
 set -euo pipefail
 
 source_config=${1:-configs/reviewer_benchmark.cluster.json}
 resume=${REVIEWER_RESUME:-}
+max_running=${REVIEWER_MAX_RUNNING:-10}
 root=${REVIEWER_OUTPUT_ROOT:-/home/projects2/bact_pheno/reviewer_benchmark}
 export REVIEWER_PYTHON REVIEWER_RUN
 REVIEWER_PYTHON=$(command -v python)
@@ -57,9 +59,6 @@ else
 fi
 
 conditions="$run/conditions.csv"
-if [[ ! -s "$run/batch_jobs.tsv" ]]; then
-  printf 'job_id\tk\trepresentation\tmodel\tindices\n' > "$run/batch_jobs.tsv"
-fi
 "$REVIEWER_PYTHON" - "$conditions" <<'PY'
 import csv
 import sys
@@ -82,79 +81,79 @@ exec "$REVIEWER_PYTHON" src/reviewer_benchmark.py prepare-splits \
 SBATCH
 fi
 
-submit_batches() {
-  local k=$1 representation=$2 model=$3
-  local batches batch job job_id status
-
-  batches=$("$REVIEWER_PYTHON" - "$conditions" "$k" "$representation" "$model" "$run" <<'PY'
+# One throttled array keeps the queue full: a task starts as soon as one ends.
+# Array task IDs are rows of this file, since the model varies between tasks.
+tasks=$(mktemp "$run/tasks.XXXXXX")
+export REVIEWER_TASKS=$tasks
+"$REVIEWER_PYTHON" - "$conditions" "$run" > "$tasks" <<'PY'
 import csv
 import sys
 from pathlib import Path
 
-path, k, representation, model, run = sys.argv[1:]
-result_dir = "models/hist_gradient_boosting" if model == "hgbm" else "."
+path, run = sys.argv[1:]
 with open(path, newline="") as manifest:
-    indices = [
-        str(index)
-        for index, row in enumerate(csv.DictReader(manifest))
-        if row["total_k"] == k and row["representation"] == representation
-        # run-condition writes condition.json last, so it marks completion.
-        and not (
-            Path(run) / "conditions" / row["condition_id"] / result_dir / "condition.json"
-        ).exists()
-    ]
-for start in range(0, len(indices), 10):
-    print(",".join(indices[start:start + 10]))
+    rows = list(enumerate(csv.DictReader(manifest)))
+task_id = 0
+for k in ("8", "10", "12"):
+    for representation, model, result_dir in (
+        ("prefix_filtered", "logistic_regression", "."),
+        ("prefix_filtered", "hgbm", "models/hist_gradient_boosting"),
+        ("full", "logistic_regression", "."),
+    ):
+        selected = [
+            (index, row) for index, row in rows
+            if row["total_k"] == k and row["representation"] == representation
+        ]
+        if not selected:
+            raise SystemExit(f"No conditions for k={k}, {representation}")
+        for index, row in selected:
+            # run-condition writes condition.json last, so it marks completion.
+            result = Path(run) / "conditions" / row["condition_id"] / result_dir
+            if not (result / "condition.json").exists():
+                print(task_id, index, model, row["condition_id"], sep="\t")
+                task_id += 1
 PY
-  )
 
-  if [[ -z "$batches" ]]; then
-    printf 'Nothing to run for k=%s %s %s\n' "$k" "$representation" "$model"
-    return 0
-  fi
+count=$(wc -l < "$tasks" | tr -d '[:space:]')
+if (( count == 0 )); then
+  rm "$tasks"
+  printf 'Nothing to run: every condition is complete in %s\n' "$run"
+  exit 0
+fi
 
-  while IFS= read -r batch; do
-    printf 'Submitting k=%s %s %s, indices %s\n' \
-      "$k" "$representation" "$model" "$batch"
-    status=0
-    job=$(REVIEWER_MODEL="$model" sbatch --wait --parsable --export=ALL \
-      --job-name="reviewer-$model" --array="$batch" \
-      --cpus-per-task=2 --mem=32G --time=12:00:00 \
-      --output="$run/benchmark-%A_%a.out" \
-      --error="$run/benchmark-%A_%a.err" <<'SBATCH'
+printf 'Submitting %s tasks, at most %s running at once. Task list: %s\n' \
+  "$count" "$max_running" "$tasks"
+status=0
+job=$(sbatch --wait --parsable --export=ALL \
+  --job-name=reviewer-096 --array="0-$((count - 1))%$max_running" \
+  --cpus-per-task=2 --mem=32G --time=12:00:00 \
+  --output="$run/benchmark-%A_%a.out" \
+  --error="$run/benchmark-%A_%a.err" <<'SBATCH' | tee /dev/stderr
 #!/usr/bin/env bash
 set -euo pipefail
+IFS=$'\t' read -r _ index model _ < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$REVIEWER_TASKS")
 exec "$REVIEWER_PYTHON" src/reviewer_benchmark.py run-condition \
   --config "$REVIEWER_RUN/resolved_run_manifest.json" \
   --condition-manifest "$REVIEWER_RUN/conditions.csv" \
   --split-manifest "$REVIEWER_RUN/split_manifest.csv" \
-  --condition-index "$SLURM_ARRAY_TASK_ID" --model "$REVIEWER_MODEL" --workers 2
+  --condition-index "$index" --model "$model" --workers 2
 SBATCH
-    ) || status=$?
+) || status=$?
 
-    job_id=${job%%;*}
-    if [[ "$job_id" =~ ^[0-9]+$ ]]; then
-      printf '%s\t%s\t%s\t%s\t%s\n' \
-        "$job_id" "$k" "$representation" "$model" "$batch" >> "$run/batch_jobs.tsv"
-      printf 'Collecting Slurm accounting for %s\n' "$job_id"
-      if ! sacct -j "$job_id" -P \
-        --format=JobID,State,Elapsed,AllocCPUS,ReqMem,MaxRSS,ExitCode \
-        > "$run/accounting-$job_id.psv"; then
-        printf 'Accounting unavailable for %s. Query it later with sacct.\n' "$job_id" >&2
-      fi
-    fi
+job_id=${job%%;*}
+if [[ "$job_id" =~ ^[0-9]+$ ]]; then
+  printf '%s\t%s\n' "$job_id" "$tasks" >> "$run/array_jobs.tsv"
+  printf 'Collecting Slurm accounting for %s\n' "$job_id"
+  if ! sacct -j "$job_id" -P \
+    --format=JobID,State,Elapsed,AllocCPUS,ReqMem,MaxRSS,ExitCode \
+    > "$run/accounting-$job_id.psv"; then
+    printf 'Accounting unavailable for %s. Query it later with sacct.\n' "$job_id" >&2
+  fi
+fi
 
-    if (( status != 0 )); then
-      printf 'Batch %s failed or could not be submitted. See %s\n' "${job_id:-unknown}" "$run" >&2
-      return "$status"
-    fi
-  done <<< "$batches"
-}
+if (( status != 0 )); then
+  printf 'Job %s had failures or could not be submitted. See %s\n' "${job_id:-unknown}" "$run" >&2
+  exit "$status"
+fi
 
-for k in 8 10 12; do
-  submit_batches "$k" prefix_filtered logistic_regression
-  submit_batches "$k" prefix_filtered hgbm
-  submit_batches "$k" full logistic_regression
-done
-
-printf 'All 0.96 benchmark batches completed. Results: %s\n' "$run"
+printf 'All 0.96 benchmark conditions completed. Results: %s\n' "$run"
