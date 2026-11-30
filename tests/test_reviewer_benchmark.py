@@ -223,6 +223,7 @@ def test_single_condition_writes_tidy_fold_prediction_and_resource_outputs(tmp_p
         )
     label_path = tmp_path / "labels.csv"
     split_path = tmp_path / "splits.csv"
+    labels.append({"genome_id": "unlabelled", "trait": None})
     pd.DataFrame(labels).to_csv(label_path, index=False)
     pd.DataFrame(split_rows).to_csv(split_path, index=False)
     config = {
@@ -258,7 +259,9 @@ def test_single_condition_writes_tidy_fold_prediction_and_resource_outputs(tmp_p
         "output_dir": str(tmp_path / "output"),
     }
 
-    output = run_condition(config, build_condition_manifest(config).iloc[0], split_path)
+    serialized_condition = build_condition_manifest(config).iloc[0].to_dict()
+    serialized_condition["positive_class"] = "1"
+    output = run_condition(config, serialized_condition, split_path)
 
     metrics = pd.read_parquet(output / "metrics.parquet")
     predictions = pd.read_parquet(output / "predictions.parquet")
@@ -282,9 +285,7 @@ def test_single_condition_writes_tidy_fold_prediction_and_resource_outputs(tmp_p
     assert isinstance(condition["n_classes"], int)
 
     parallel_config = {**config, "output_dir": str(tmp_path / "parallel")}
-    parallel_output = run_condition(
-        parallel_config, build_condition_manifest(config).iloc[0], split_path, workers=2
-    )
+    parallel_output = run_condition(parallel_config, serialized_condition, split_path, workers=2)
     serial_matrix = load_npz(next(output.glob("*.npz")))
     parallel_matrix = load_npz(next(parallel_output.glob("*.npz")))
     assert (serial_matrix != parallel_matrix).nnz == 0
