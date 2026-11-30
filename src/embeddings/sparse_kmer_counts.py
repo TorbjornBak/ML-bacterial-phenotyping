@@ -18,6 +18,7 @@ from itertools import islice
 from pathlib import Path
 import re
 from typing import Any
+import uuid
 
 import numpy as np
 from scipy import sparse
@@ -170,10 +171,23 @@ class SparseKmerCounts:
 
         metadata = dict(self.metadata)
         metadata["dataset"] = dataset_name
-        sparse.save_npz(destination, self.matrix, compressed=True)
-        destination.with_suffix(".json").write_text(
-            json.dumps(metadata, indent=2, sort_keys=True), encoding="utf-8"
-        )
+        # Jobs for different models can save the same matrix at the same time.
+        # Rename complete files into place so neither sees a partial write.
+        metadata_path = destination.with_suffix(".json")
+        token = uuid.uuid4().hex
+        matrix_tmp = destination.with_name(f".{token}.matrix.tmp")
+        metadata_tmp = destination.with_name(f".{token}.metadata.tmp")
+        try:
+            with matrix_tmp.open("wb") as handle:
+                sparse.save_npz(handle, self.matrix, compressed=True)
+            metadata_tmp.write_text(
+                json.dumps(metadata, indent=2, sort_keys=True), encoding="utf-8"
+            )
+            matrix_tmp.replace(destination)
+            metadata_tmp.replace(metadata_path)
+        finally:
+            matrix_tmp.unlink(missing_ok=True)
+            metadata_tmp.unlink(missing_ok=True)
         return destination
 
     @classmethod
