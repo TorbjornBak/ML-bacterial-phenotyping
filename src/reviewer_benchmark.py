@@ -816,7 +816,10 @@ def _run_condition(
     prediction_rows: list[dict[str, Any]] = []
     score_rows: list[dict[str, Any]] = []
     metric_rows: list[dict[str, Any]] = []
-    positive_class = _resolve_class(condition.get("positive_class"), expected_classes)
+    # A mixed-type condition CSV can store a numeric class as text, while
+    # missing labels can make the labels CSV load the same class as a float.
+    declared_positive_class = _resolve_class(condition.get("positive_class"), declared_classes)
+    positive_class = _resolve_class(declared_positive_class, expected_classes)
     fold_progress = tqdm(
         sorted(np.unique(folds)), desc="Evaluating folds", unit="fold",
         position=progress_position, leave=False, dynamic_ncols=True,
