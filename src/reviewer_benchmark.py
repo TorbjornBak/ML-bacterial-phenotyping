@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import re
+import socket
 import subprocess
 import traceback
 from collections import OrderedDict
@@ -935,6 +936,7 @@ def _run_condition(
         "split_manifest_sha256": _manifest_digest(split_manifest_path),
         "cache_state": "warm" if cache_used else "cold",
         "counting_workers": 0 if cache_used else workers,
+        "hostname": socket.gethostname(),
     }
     overall_measurement.__exit__(None, None, None)
     overall_measurement.record["cache_state"] = resource_common["cache_state"]

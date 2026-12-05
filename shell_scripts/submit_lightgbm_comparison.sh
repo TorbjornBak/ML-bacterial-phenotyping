@@ -13,9 +13,12 @@
 # there, and LightGBM accuracy is paired with original HGBM results where they exist.
 # HGBM and logistic-regression reruns go to models/<model>_warm, so the original
 # (cold-cache) results stay untouched and all three models are measured warm.
+# One array task per condition runs its models one after another (logistic regression,
+# LightGBM, HGBM), so each condition's paired timings come from the same node even
+# though the partition mixes hardware generations.  A failed model does not stop the
+# others; the task then exits non-zero.
 # Set COMPARISON_MAX_RUNNING to change how many tasks run at once (default 10).
-# Set COMPARISON_PARTITION to pin all tasks to one node type (default cpu), so
-# paired run times are measured on identical hardware.  Set it empty to not pin.
+# Set COMPARISON_PARTITION to choose the partition (default cpu); empty means any.
 # Set COMPARISON_DRY_RUN=1 to only write and print the task list.
 # Conditions whose primary logistic-regression task is unfinished (so no cached
 # matrix yet) are skipped and reported.  Rerun this script later to queue them.
@@ -80,10 +83,11 @@ def pick(k: int, per_length: int):
     return rows.groupby(["phenotype", "prefix_length"]).head(per_length)
 
 
-every = ("hgbm", "lightgbm", "logistic_regression")
+# Fastest first, so a slow HGBM fit cannot starve the other models of time.
+every = ("logistic_regression", "lightgbm", "hgbm")
 plan = [(pick(12, 1), every, "B"), (pick(10, 3), every, "A")]
 full8 = conditions[(conditions["total_k"] == 8) & (conditions["representation"] == "full")]
-plan.append((full8, ("lightgbm", "logistic_regression"), "C"))
+plan.append((full8, ("logistic_regression", "lightgbm"), "C"))
 result_names = {
     "hgbm": "hist_gradient_boosting_warm",
     "lightgbm": "lightgbm",
@@ -112,13 +116,13 @@ for rows, models, tier in plan:
                     "Set COMPARISON_ALLOW_COLD=1 to recount."
                 )
             cold += 1
-        for model in models:
-            if model == "hgbm" and row.prefix_length < DENSE_HGBM_MIN_PREFIX_LENGTH:
-                continue
-            result = directory / "models" / result_names[model]
-            if (result / "condition.json").exists():
-                continue
-            print(task_id, row.index, model, tier, row.condition_id, sep="\t")
+        todo = [
+            model for model in models
+            if not (model == "hgbm" and row.prefix_length < DENSE_HGBM_MIN_PREFIX_LENGTH)
+            and not (directory / "models" / result_names[model] / "condition.json").exists()
+        ]
+        if todo:
+            print(task_id, row.index, ",".join(todo), tier, row.condition_id, sep="\t")
             task_id += 1
 if cold:
     print(f"{cold} conditions have no cached matrix and will be recounted.", file=sys.stderr)
@@ -136,8 +140,9 @@ if (( count == 0 )); then
   printf 'Nothing to queue now in %s (see any skipped conditions above).\n' "$REVIEWER_RUN"
   exit 0
 fi
-printf 'Task list (%s tasks, partition: %s): %s\n' "$count" "${partition:-any}" "$tasks"
-cut -f3,4 "$tasks" | sort | uniq -c
+printf 'Task list (%s conditions, partition: %s): %s\n' "$count" "${partition:-any}" "$tasks"
+printf 'Model runs per tier:\n'
+awk -F'\t' '{n=split($3, m, ","); for (i=1; i<=n; i++) print m[i] "\t" $4}' "$tasks" | sort | uniq -c
 if [[ -n "${COMPARISON_DRY_RUN:-}" ]]; then
   exit 0
 fi
@@ -145,22 +150,32 @@ fi
 status=0
 job=$(sbatch --wait --parsable --export=ALL ${partition_args[@]+"${partition_args[@]}"} \
   --job-name=lgbm-vs-hgbm --array="0-$((count - 1))%$max_running" \
-  --cpus-per-task=2 --mem=32G --time=12:00:00 \
+  --cpus-per-task=2 --mem=32G --time=16:00:00 \
   --output="$REVIEWER_RUN/comparison-%A_%a.out" \
   --error="$REVIEWER_RUN/comparison-%A_%a.err" <<'SBATCH' | tee /dev/stderr
 #!/usr/bin/env bash
-set -euo pipefail
-IFS=$'\t' read -r _ index model _ _ < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$REVIEWER_TASKS")
-suffix=()
-if [[ "$model" != "lightgbm" ]]; then
-  suffix=(--result-suffix warm)
-fi
-exec "$REVIEWER_PYTHON" src/reviewer_benchmark.py run-condition \
-  --config "$REVIEWER_RUN/resolved_run_manifest.json" \
-  --condition-manifest "$REVIEWER_RUN/conditions.csv" \
-  --split-manifest "$REVIEWER_RUN/split_manifest.csv" \
-  --condition-index "$index" --model "$model" --reuse-features --no-progress \
-  ${suffix[@]+"${suffix[@]}"}
+set -uo pipefail
+IFS=$'\t' read -r _ index models _ condition < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$REVIEWER_TASKS")
+printf '%s on %s: %s\n' "$condition" "$(hostname)" "$models"
+failed=0
+IFS=, read -r -a model_list <<< "$models"
+for model in "${model_list[@]}"; do
+  suffix=()
+  if [[ "$model" != "lightgbm" ]]; then
+    suffix=(--result-suffix warm)
+  fi
+  printf '[%s] starting %s\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$model"
+  if ! "$REVIEWER_PYTHON" src/reviewer_benchmark.py run-condition \
+    --config "$REVIEWER_RUN/resolved_run_manifest.json" \
+    --condition-manifest "$REVIEWER_RUN/conditions.csv" \
+    --split-manifest "$REVIEWER_RUN/split_manifest.csv" \
+    --condition-index "$index" --model "$model" --reuse-features --no-progress \
+    ${suffix[@]+"${suffix[@]}"}; then
+    printf '[%s] %s FAILED\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$model" >&2
+    failed=1
+  fi
+done
+exit "$failed"
 SBATCH
 ) || status=$?
 
@@ -168,7 +183,7 @@ job_id=${job%%;*}
 if [[ "$job_id" =~ ^[0-9]+$ ]]; then
   printf '%s\t%s\n' "$job_id" "$tasks" >> "$REVIEWER_RUN/comparison_array_jobs.tsv"
   sacct -j "$job_id" -P \
-    --format=JobID,State,Elapsed,AllocCPUS,ReqMem,MaxRSS,ExitCode \
+    --format=JobID,State,Elapsed,NodeList,AllocCPUS,ReqMem,MaxRSS,ExitCode \
     > "$REVIEWER_RUN/comparison-accounting-$job_id.psv" \
     || printf 'Accounting unavailable for %s. Query it later with sacct.\n' "$job_id" >&2
 fi
