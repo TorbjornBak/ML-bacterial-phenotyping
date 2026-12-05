@@ -12,6 +12,9 @@
 # (cold-cache) results stay untouched and all three models are measured warm.
 # Set COMPARISON_MAX_RUNNING to change how many tasks run at once (default 10).
 # Set COMPARISON_DRY_RUN=1 to only write and print the task list.
+# Conditions whose primary-benchmark tasks are unfinished are skipped and reported:
+# a running primary task rewrites the cached matrix, and the original HGBM metrics
+# are needed for pairing.  Rerun this script later to queue them.
 # Set COMPARISON_ALLOW_COLD=1 to recount k-mers where no cached matrix exists;
 # stage_peak_rss_bytes still separates fitting memory from counting memory.
 set -euo pipefail
@@ -48,6 +51,7 @@ import pandas as pd
 run = Path(sys.argv[1])
 allow_cold = bool(sys.argv[2])
 cold = 0
+waiting = []
 conditions = pd.read_csv(run / "conditions.csv").reset_index(names="index")
 phenotypes = ("gentamicin_resistance", "motility", "nitrate_to_nitrite")
 conditions = conditions[conditions["phenotype"].isin(phenotypes)]
@@ -76,10 +80,21 @@ result_names = {
     "logistic_regression": "logistic_regression_warm",
 }
 
+def primary_complete(directory: Path, representation: str) -> bool:
+    """The primary benchmark writes condition.json last, so it marks completion."""
+    done = (directory / "condition.json").exists()
+    if representation == "prefix_filtered":
+        done = done and (directory / "models" / "hist_gradient_boosting" / "condition.json").exists()
+    return done
+
+
 task_id = 0
 for rows, models, tier in plan:
     for row in rows.itertuples():
         directory = run / "conditions" / row.condition_id
+        if not primary_complete(directory, row.representation):
+            waiting.append(f"{tier}\t{row.condition_id}")
+            continue
         if not any(directory.glob("*_sparse_kmers_*.npz")):
             if not allow_cold:
                 raise SystemExit(
@@ -95,12 +110,18 @@ for rows, models, tier in plan:
             task_id += 1
 if cold:
     print(f"{cold} conditions have no cached matrix and will be recounted.", file=sys.stderr)
+if waiting:
+    print(
+        f"Skipped {len(waiting)} conditions whose primary tasks are unfinished "
+        "(rerun this script once they complete):",
+        *waiting, sep="\n  ", file=sys.stderr,
+    )
 PY
 
 count=$(wc -l < "$tasks" | tr -d '[:space:]')
 if (( count == 0 )); then
   rm "$tasks"
-  printf 'Nothing to run: every comparison task is complete in %s\n' "$REVIEWER_RUN"
+  printf 'Nothing to queue now in %s (see any skipped conditions above).\n' "$REVIEWER_RUN"
   exit 0
 fi
 printf 'Task list (%s tasks): %s\n' "$count" "$tasks"
