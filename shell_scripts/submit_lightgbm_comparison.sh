@@ -14,6 +14,8 @@
 # HGBM and logistic-regression reruns go to models/<model>_warm, so the original
 # (cold-cache) results stay untouched and all three models are measured warm.
 # Set COMPARISON_MAX_RUNNING to change how many tasks run at once (default 10).
+# Set COMPARISON_PARTITION to pin all tasks to one node type (default compute), so
+# paired run times are measured on identical hardware.  Set it empty to not pin.
 # Set COMPARISON_DRY_RUN=1 to only write and print the task list.
 # Conditions whose primary logistic-regression task is unfinished (so no cached
 # matrix yet) are skipped and reported.  Rerun this script later to queue them.
@@ -24,6 +26,11 @@ set -euo pipefail
 
 run=${1:?Usage: submit_lightgbm_comparison.sh /path/to/primary_096.XXXXXX}
 max_running=${COMPARISON_MAX_RUNNING:-10}
+partition=${COMPARISON_PARTITION-compute}
+partition_args=()
+if [[ -n "$partition" ]]; then
+  partition_args=(--partition="$partition")
+fi
 REVIEWER_RUN=$(cd "$run" && pwd)
 REVIEWER_PYTHON=$(command -v python)
 export REVIEWER_RUN REVIEWER_PYTHON
@@ -129,14 +136,14 @@ if (( count == 0 )); then
   printf 'Nothing to queue now in %s (see any skipped conditions above).\n' "$REVIEWER_RUN"
   exit 0
 fi
-printf 'Task list (%s tasks): %s\n' "$count" "$tasks"
+printf 'Task list (%s tasks, partition: %s): %s\n' "$count" "${partition:-any}" "$tasks"
 cut -f3,4 "$tasks" | sort | uniq -c
 if [[ -n "${COMPARISON_DRY_RUN:-}" ]]; then
   exit 0
 fi
 
 status=0
-job=$(sbatch --wait --parsable --export=ALL \
+job=$(sbatch --wait --parsable --export=ALL ${partition_args[@]+"${partition_args[@]}"} \
   --job-name=lgbm-vs-hgbm --array="0-$((count - 1))%$max_running" \
   --cpus-per-task=2 --mem=32G --time=12:00:00 \
   --output="$REVIEWER_RUN/comparison-%A_%a.out" \
