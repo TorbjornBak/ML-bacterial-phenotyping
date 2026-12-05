@@ -14,7 +14,7 @@
 # HGBM and logistic-regression reruns go to models/<model>_warm, so the original
 # (cold-cache) results stay untouched and all three models are measured warm.
 # Set COMPARISON_MAX_RUNNING to change how many tasks run at once (default 10).
-# Set COMPARISON_PARTITION to pin all tasks to one node type (default compute), so
+# Set COMPARISON_PARTITION to pin all tasks to one node type (default cpu), so
 # paired run times are measured on identical hardware.  Set it empty to not pin.
 # Set COMPARISON_DRY_RUN=1 to only write and print the task list.
 # Conditions whose primary logistic-regression task is unfinished (so no cached
@@ -26,7 +26,7 @@ set -euo pipefail
 
 run=${1:?Usage: submit_lightgbm_comparison.sh /path/to/primary_096.XXXXXX}
 max_running=${COMPARISON_MAX_RUNNING:-10}
-partition=${COMPARISON_PARTITION-compute}
+partition=${COMPARISON_PARTITION-cpu}
 partition_args=()
 if [[ -n "$partition" ]]; then
   partition_args=(--partition="$partition")
