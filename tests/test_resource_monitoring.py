@@ -78,3 +78,32 @@ def test_resource_monitor_records_failed_stages_before_propagating_error():
             raise RuntimeError("boom")
     assert len(monitor.records) == 1
     assert monitor.records[0]["stage"] == "fitting"
+
+
+def test_stage_peak_rss_excludes_the_process_lifetime_high_water_mark(monkeypatch):
+    """ru_maxrss never falls, so it must not leak into the per-stage peak."""
+
+    pytest.importorskip("psutil")
+    import utilities.resource_monitoring as monitoring
+
+    live = iter([100, 120, 110, 105, 105, 105, 105, 105])
+    monkeypatch.setattr(monitoring, "_live_rss_bytes", lambda pid: next(live, 105))
+    monkeypatch.setattr(monitoring, "_self_rss_bytes", lambda: 10_000)
+    with measure_stage("fitting", sample_interval_seconds=0.001) as stage:
+        time.sleep(0.02)
+
+    record = stage.record
+    assert record["start_rss_bytes"] == 100
+    assert 105 <= record["stage_peak_rss_bytes"] <= 120
+    assert record["peak_rss_bytes"] == 10_000
+
+
+def test_stage_peak_rss_is_none_without_live_sampling(monkeypatch):
+    import utilities.resource_monitoring as monitoring
+
+    monkeypatch.setattr(monitoring, "_live_rss_bytes", lambda pid: None)
+    with measure_stage("fitting") as stage:
+        pass
+    assert stage.record["start_rss_bytes"] is None
+    assert stage.record["stage_peak_rss_bytes"] is None
+    assert stage.record["peak_rss_bytes"] > 0

@@ -6,6 +6,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import re
 import subprocess
 import traceback
 from collections import OrderedDict
@@ -624,6 +625,8 @@ def _normalise_model_name(model_name: str) -> str:
         "hgb": "hist_gradient_boosting",
         "hgbm": "hist_gradient_boosting",
         "hist_gradient_boosting": "hist_gradient_boosting",
+        "lgbm": "lightgbm",
+        "lightgbm": "lightgbm",
     }
     try:
         return aliases[str(model_name).lower()]
@@ -634,6 +637,28 @@ def _normalise_model_name(model_name: str) -> str:
 def _model_parameters(config: Mapping[str, Any], model_name: str) -> dict[str, Any]:
     if model_name == "logistic_regression":
         return dict(config.get("model", {}))
+    seed = int(config.get("split_seed", config.get("prefix_seed", 0)))
+    if model_name == "lightgbm":
+        # Mirror the HGBM defaults so the comparison isolates the library and
+        # the sparse input.  sklearn's max_features samples per split, which is
+        # LightGBM's feature_fraction_bynode.  Both run single-threaded.
+        lightgbm_defaults = {
+            "n_estimators": 100,
+            "learning_rate": 0.01,
+            "reg_lambda": 1e-3,
+            "feature_fraction_bynode": 0.9,
+            "class_weight": "balanced",
+            "num_leaves": 31,
+            "min_child_samples": 20,
+            "max_bin": 255,
+            "random_state": seed,
+            "n_jobs": 1,
+            "deterministic": True,
+            "force_col_wise": True,
+            "verbose": -1,
+        }
+        lightgbm_defaults.update(config.get("lightgbm_model", {}))
+        return lightgbm_defaults
     defaults = {
         "loss": "log_loss",
         "learning_rate": 0.01,
@@ -641,7 +666,7 @@ def _model_parameters(config: Mapping[str, Any], model_name: str) -> dict[str, A
         "max_features": 0.9,
         "class_weight": "balanced",
         "max_iter": 100,
-        "random_state": int(config.get("split_seed", config.get("prefix_seed", 0))),
+        "random_state": seed,
     }
     defaults.update(config.get("hgbm_model", {}))
     return defaults
@@ -652,6 +677,10 @@ def _new_classifier(model_name: str, parameters: Mapping[str, Any]):
         from sklearn.linear_model import LogisticRegression
 
         return LogisticRegression(**parameters)
+    if model_name == "lightgbm":
+        from lightgbm import LGBMClassifier
+
+        return LGBMClassifier(**parameters)
     from sklearn.ensemble import HistGradientBoostingClassifier
 
     return HistGradientBoostingClassifier(**parameters)
@@ -666,6 +695,7 @@ def _run_condition(
     model_name: str = "logistic_regression",
     workers: int = 1,
     progress_position: int | None = None,
+    result_suffix: str | None = None,
     overall_measurement: Any,
 ) -> Path:
     """Execute one full or prefix-filtered condition and persist tidy outputs."""
@@ -750,10 +780,11 @@ def _run_condition(
     prefix = None if prefix_value is None or pd.isna(prefix_value) or str(prefix_value) == "" else str(prefix_value)
     if model_name == "hist_gradient_boosting" and prefix is None:
         raise ValueError("HistGradientBoosting is limited to prefix-filtered conditions")
+    model_directory_name = model_name + (f"_{result_suffix}" if result_suffix else "")
     result_directory = (
         output_directory
-        if model_name == "logistic_regression"
-        else output_directory / "models" / model_name
+        if model_directory_name == "logistic_regression"
+        else output_directory / "models" / model_directory_name
     )
     result_directory.mkdir(parents=True, exist_ok=True)
     expected_matrix_name = (
@@ -808,6 +839,9 @@ def _run_condition(
             matrix_path = features.save(output_directory, dataset=dataset_name)
 
     model_matrix = features.matrix
+    if model_name == "lightgbm":
+        # LightGBM bins CSR input directly; float32 halves the copy it makes.
+        model_matrix = features.matrix.astype("float32")
     if model_name == "hist_gradient_boosting":
         with monitor.stage("dense_conversion"):
             model_matrix = features.matrix.toarray()
@@ -916,6 +950,7 @@ def _run_condition(
             {
                 **strict_condition,
                 "model_name": model_name,
+                "result_suffix": result_suffix,
                 "model_parameters": model_parameters,
             },
             indent=2,
@@ -935,6 +970,7 @@ def run_condition(
     model_name: str = "logistic_regression",
     workers: int = 1,
     progress_position: int | None = None,
+    result_suffix: str | None = None,
 ) -> Path:
     """Run one condition and always close the process-wide resource sampler.
 
@@ -949,6 +985,8 @@ def run_condition(
 
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
         raise ValueError("workers must be a positive integer")
+    if result_suffix is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", str(result_suffix)):
+        raise ValueError("result_suffix may only contain letters, digits, '_' and '-'")
 
     condition_id = str(condition["condition_id"])
     overall_measurement = measure_stage("overall", condition_id, cache_state="unknown")
@@ -962,6 +1000,7 @@ def run_condition(
             model_name=model_name,
             workers=workers,
             progress_position=progress_position,
+            result_suffix=result_suffix,
             overall_measurement=overall_measurement,
         )
     except BaseException as error:
@@ -1005,7 +1044,11 @@ def _parser() -> argparse.ArgumentParser:
     run_arguments.add_argument(
         "--model",
         default="logistic_regression",
-        choices=("logistic_regression", "hgbm", "hist_gradient_boosting"),
+        choices=("logistic_regression", "hgbm", "hist_gradient_boosting", "lightgbm"),
+    )
+    run_arguments.add_argument(
+        "--result-suffix",
+        help="Write results to models/<model>_<suffix> (e.g. a warm-cache rerun)",
     )
     run_parser = subparsers.add_parser(
         "run-condition", parents=[run_arguments], help="Run one SLURM-safe condition manifest row"
@@ -1061,6 +1104,7 @@ def main(argv: list[str] | None = None) -> int:
                         model_name=args.model,
                         workers=args.workers,
                         progress_position=None if args.no_progress else int(batch),
+                        result_suffix=args.result_suffix,
                     )
                 except Exception as error:
                     write_failure_record(config["output_dir"], condition, error)
