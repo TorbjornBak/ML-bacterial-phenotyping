@@ -8,13 +8,16 @@
 #   Tier B: k=12, 1 prefix per prefix length (2, 4, 5)   HGBM + LightGBM + logistic regression
 #   Tier A: k=10, 3 prefixes per prefix length            HGBM + LightGBM + logistic regression
 #   Tier C: full k=8                                      LightGBM + logistic regression
+# HGBM is not rerun at prefix length 2: with 65k (k=10) to 1M (k=12) dense columns it
+# takes ~10 h or exceeds the 12 h limit.  LightGBM and logistic regression still run
+# there, and LightGBM accuracy is paired with original HGBM results where they exist.
 # HGBM and logistic-regression reruns go to models/<model>_warm, so the original
 # (cold-cache) results stay untouched and all three models are measured warm.
 # Set COMPARISON_MAX_RUNNING to change how many tasks run at once (default 10).
 # Set COMPARISON_DRY_RUN=1 to only write and print the task list.
-# Conditions whose primary-benchmark tasks are unfinished are skipped and reported:
-# a running primary task rewrites the cached matrix, and the original HGBM metrics
-# are needed for pairing.  Rerun this script later to queue them.
+# Conditions whose primary logistic-regression task is unfinished (so no cached
+# matrix yet) are skipped and reported.  Rerun this script later to queue them.
+# Matrices are saved atomically, so running primary tasks cannot expose partial files.
 # Set COMPARISON_ALLOW_COLD=1 to recount k-mers where no cached matrix exists;
 # stage_peak_rss_bytes still separates fitting memory from counting memory.
 set -euo pipefail
@@ -80,19 +83,19 @@ result_names = {
     "logistic_regression": "logistic_regression_warm",
 }
 
-def primary_complete(directory: Path, representation: str) -> bool:
-    """The primary benchmark writes condition.json last, so it marks completion."""
-    done = (directory / "condition.json").exists()
-    if representation == "prefix_filtered":
-        done = done and (directory / "models" / "hist_gradient_boosting" / "condition.json").exists()
-    return done
+def primary_complete(directory: Path) -> bool:
+    """The primary logistic-regression task writes condition.json last."""
+    return (directory / "condition.json").exists()
+
+
+DENSE_HGBM_MIN_PREFIX_LENGTH = 4  # shorter prefixes are too wide for dense HGBM
 
 
 task_id = 0
 for rows, models, tier in plan:
     for row in rows.itertuples():
         directory = run / "conditions" / row.condition_id
-        if not primary_complete(directory, row.representation):
+        if not primary_complete(directory):
             waiting.append(f"{tier}\t{row.condition_id}")
             continue
         if not any(directory.glob("*_sparse_kmers_*.npz")):
@@ -103,6 +106,8 @@ for rows, models, tier in plan:
                 )
             cold += 1
         for model in models:
+            if model == "hgbm" and row.prefix_length < DENSE_HGBM_MIN_PREFIX_LENGTH:
+                continue
             result = directory / "models" / result_names[model]
             if (result / "condition.json").exists():
                 continue
