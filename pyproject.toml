@@ -22,7 +22,9 @@ dependencies = ["torch",
                 "sourmash",
                 "shap",
                 "fastcluster",
-                "scipy"]
+                "scipy",
+                "psutil",
+                "lightgbm"]
 
 [project.scripts]
 bacml = "bacml:cli"

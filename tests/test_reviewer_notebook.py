@@ -4,7 +4,7 @@ from pathlib import Path
 import pandas as pd
 
 
-def test_notebook_loader_uses_explicit_filenames_and_ignores_exports(tmp_path, monkeypatch):
+def test_notebook_loader_uses_explicit_filenames_and_ignores_exports(tmp_path):
     output = tmp_path / "reviewer_benchmark"
     condition = output / "conditions" / "toy"
     readable = output / "readable"
@@ -22,11 +22,13 @@ def test_notebook_loader_uses_explicit_filenames_and_ignores_exports(tmp_path, m
     ).to_csv(readable / "fold_metrics.csv", index=False)
     (condition / "toy_prefix_metadata.json").write_text('{"prefix": "ATG"}')
 
-    monkeypatch.setenv("REVIEWER_BENCHMARK_OUTPUT", str(output))
     notebook_path = Path(__file__).parents[1] / "notebooks" / "reviewer_benchmark.ipynb"
     notebook = json.loads(notebook_path.read_text())
+    settings = "".join(notebook["cells"][1]["source"])
+    configured = 'RESULTS_DIR = "results/reviewer_benchmark_all_jaccard_096_2026_12_05"'
+    assert configured in settings
     namespace = {}
-    exec("".join(notebook["cells"][1]["source"]), namespace)
+    exec(settings.replace(configured, f"RESULTS_DIR = {str(output)!r}"), namespace)
     exec("".join(notebook["cells"][3]["source"]), namespace)
 
     assert namespace["metrics"]["condition_id"].tolist() == ["toy"]

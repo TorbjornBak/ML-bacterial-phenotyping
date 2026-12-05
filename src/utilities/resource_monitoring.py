@@ -28,6 +28,8 @@ RESOURCE_FIELDS = (
     "wall_time_seconds",
     "cpu_time_seconds",
     "peak_rss_bytes",
+    "start_rss_bytes",
+    "stage_peak_rss_bytes",
     "gpu_peak_allocated_bytes",
     "gpu_peak_reserved_bytes",
     "started_at",
@@ -36,7 +38,12 @@ RESOURCE_FIELDS = (
 
 
 def _self_rss_bytes() -> int:
-    """Return the current process' RSS, in bytes, on macOS and Linux."""
+    """Return the process' lifetime peak RSS (``ru_maxrss``), in bytes.
+
+    This high-water mark never decreases, so it cannot attribute memory to a
+    stage that runs after a more memory-hungry one.  ``stage_peak_rss_bytes``
+    uses live sampling for that instead.
+    """
 
     value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     # Darwin reports bytes, Linux reports KiB.
@@ -84,27 +91,33 @@ def _reset_cuda_peaks(enabled: bool) -> None:
         return
 
 
-def _descendant_rss_bytes(pid: int) -> int:
-    """Sample a process tree when psutil is installed, with a safe fallback."""
+def _live_rss_bytes(pid: int) -> int | None:
+    """Return the current RSS of a live process tree, or ``None`` without psutil."""
 
     try:
         import psutil  # optional: avoid making monitoring a hard dependency
     except ImportError:
-        pass
-    else:
-        try:
-            process = psutil.Process(pid)
-            rss = process.memory_info().rss
-            for child in process.children(recursive=True):
-                try:
-                    rss += child.memory_info().rss
-                except (psutil.Error, OSError):
-                    # Workers can exit between enumeration and the RSS read.
-                    continue
-            return int(rss)
-        except (psutil.Error, OSError, RuntimeError):
-            pass
+        return None
+    try:
+        process = psutil.Process(pid)
+        rss = process.memory_info().rss
+        for child in process.children(recursive=True):
+            try:
+                rss += child.memory_info().rss
+            except (psutil.Error, OSError):
+                # Workers can exit between enumeration and the RSS read.
+                continue
+        return int(rss)
+    except (psutil.Error, OSError, RuntimeError):
+        return None
 
+
+def _descendant_rss_bytes(pid: int) -> int:
+    """Sample a process tree when psutil is installed, with a safe fallback."""
+
+    live = _live_rss_bytes(pid)
+    if live is not None:
+        return live
     # OS accounting is less precise than sampling the live process tree.
     return max(_self_rss_bytes(), _children_max_rss_bytes())
 
@@ -123,6 +136,8 @@ class StageMeasurement:
     _started_at: str = field(init=False, repr=False)
     _cpu_started: float = field(init=False, repr=False)
     _peak_rss: int = field(init=False, repr=False)
+    _start_live_rss: int | None = field(init=False, default=None, repr=False)
+    _stage_peak_rss: int | None = field(init=False, default=None, repr=False)
     _stop: threading.Event = field(init=False, repr=False)
     _sampler: threading.Thread | None = field(init=False, default=None, repr=False)
 
@@ -130,23 +145,41 @@ class StageMeasurement:
         self._started = time.perf_counter()
         self._started_at = _datetime.datetime.now(_datetime.timezone.utc).isoformat()
         self._cpu_started = _cpu_seconds()
-        self._peak_rss = _descendant_rss_bytes(os.getpid())
+        self._start_live_rss = _live_rss_bytes(os.getpid())
+        self._stage_peak_rss = self._start_live_rss
+        self._peak_rss = (
+            self._start_live_rss
+            if self._start_live_rss is not None
+            else _descendant_rss_bytes(os.getpid())
+        )
         _reset_cuda_peaks(self.gpu_enabled)
         self._stop = threading.Event()
 
         def sample() -> None:
             while not self._stop.wait(max(float(self.sample_interval_seconds), 0.001)):
-                self._peak_rss = max(self._peak_rss, _descendant_rss_bytes(os.getpid()))
+                self._sample_live_rss()
 
         # Even when psutil is absent this fallback samples the current process.
         self._sampler = threading.Thread(target=sample, name="resource-monitor", daemon=True)
         self._sampler.start()
         return self
 
+    def _sample_live_rss(self) -> None:
+        live = _live_rss_bytes(os.getpid())
+        if live is None:
+            self._peak_rss = max(self._peak_rss, _descendant_rss_bytes(os.getpid()))
+            return
+        self._peak_rss = max(self._peak_rss, live)
+        if self._start_live_rss is not None:
+            self._stage_peak_rss = max(self._stage_peak_rss or 0, live)
+
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
         self._stop.set()
         if self._sampler is not None:
             self._sampler.join(timeout=max(self.sample_interval_seconds * 2, 0.1))
+        self._sample_live_rss()
+        # Kept for comparability with earlier runs: this includes ru_maxrss,
+        # the process' lifetime high-water mark, not just this stage.
         self._peak_rss = max(self._peak_rss, _descendant_rss_bytes(os.getpid()), _self_rss_bytes())
         gpu_allocated, gpu_reserved = _cuda_peaks(self.gpu_enabled)
         finished = time.perf_counter()
@@ -156,6 +189,8 @@ class StageMeasurement:
             "wall_time_seconds": float(finished - self._started),
             "cpu_time_seconds": max(0.0, _cpu_seconds() - self._cpu_started),
             "peak_rss_bytes": int(self._peak_rss),
+            "start_rss_bytes": self._start_live_rss,
+            "stage_peak_rss_bytes": self._stage_peak_rss,
             "gpu_peak_allocated_bytes": gpu_allocated,
             "gpu_peak_reserved_bytes": gpu_reserved,
             "started_at": self._started_at,

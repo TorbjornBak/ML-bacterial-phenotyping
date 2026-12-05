@@ -328,6 +328,74 @@ def test_single_condition_writes_tidy_fold_prediction_and_resource_outputs(tmp_p
     assert hgbm_manifest["model_name"] == "hist_gradient_boosting"
     assert hgbm_manifest["model_parameters"]["random_state"] == 7
 
+    warm_output = run_condition(
+        config,
+        prefix_condition,
+        split_path,
+        reuse_features=True,
+        model_name="hgbm",
+        result_suffix="warm",
+    )
+    assert warm_output == prefix_output / "models" / "hist_gradient_boosting_warm"
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(warm_output / "metrics.parquet"), hgbm_metrics
+    )
+
+    warm_logistic = run_condition(
+        config,
+        prefix_condition,
+        split_path,
+        reuse_features=True,
+        result_suffix="warm",
+    )
+    assert warm_logistic == prefix_output / "models" / "logistic_regression_warm"
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(warm_logistic / "metrics.parquet"),
+        pd.read_parquet(prefix_output / "metrics.parquet"),
+    )
+
+    pytest.importorskip("lightgbm")
+    lightgbm_output = run_condition(
+        config, prefix_condition, split_path, reuse_features=True, model_name="lightgbm"
+    )
+    assert lightgbm_output == prefix_output / "models" / "lightgbm"
+    lightgbm_resources = pd.read_parquet(lightgbm_output / "resources.parquet")
+    lightgbm_manifest = json.loads((lightgbm_output / "condition.json").read_text())
+    assert "dense_conversion" not in set(lightgbm_resources["stage"])
+    assert {"start_rss_bytes", "stage_peak_rss_bytes"}.issubset(lightgbm_resources)
+    assert lightgbm_manifest["model_name"] == "lightgbm"
+    assert lightgbm_manifest["model_parameters"]["random_state"] == 7
+    assert lightgbm_manifest["model_parameters"]["n_jobs"] == 1
+
+    full_condition = build_condition_manifest(config).query("representation == 'full'").iloc[0]
+    full_lightgbm = run_condition(
+        config, full_condition, split_path, reuse_features=True, model_name="lightgbm"
+    )
+    full_metrics = pd.read_parquet(full_lightgbm / "metrics.parquet")
+    assert set(full_metrics["model_name"]) == {"lightgbm"}
+    with pytest.raises(ValueError, match="prefix-filtered"):
+        run_condition(
+            config, full_condition, split_path, reuse_features=True, model_name="hgbm"
+        )
+
+
+def test_lightgbm_gives_the_same_probabilities_for_sparse_and_dense_input():
+    pytest.importorskip("lightgbm")
+    import numpy as np
+    from scipy.sparse import random as sparse_random
+
+    from reviewer_benchmark import _model_parameters, _new_classifier
+
+    generator = np.random.default_rng(3)
+    matrix = sparse_random(200, 300, density=0.05, format="csr", random_state=3, dtype=np.float32)
+    labels = (matrix[:, :10].sum(axis=1).A1 + generator.normal(0, 0.01, 200) > 0.05).astype(int)
+    parameters = _model_parameters({"split_seed": 3}, "lightgbm")
+    sparse_model = _new_classifier("lightgbm", parameters).fit(matrix, labels)
+    dense_model = _new_classifier("lightgbm", parameters).fit(matrix.toarray(), labels)
+    np.testing.assert_allclose(
+        sparse_model.predict_proba(matrix), dense_model.predict_proba(matrix.toarray()), atol=1e-6
+    )
+
 
 @pytest.mark.parametrize("file_type", ["fasta", "parquet"])
 def test_prepare_split_manifest_clusters_full_genomes_and_writes_reusable_folds(
