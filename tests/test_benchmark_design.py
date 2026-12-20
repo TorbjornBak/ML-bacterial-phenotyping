@@ -272,3 +272,23 @@ def test_split_manifest_reduces_folds_deterministically_when_class_coverage_is_l
     )
     assert manifest["fold_id"].nunique() == 1
     assert "fold_reduction" in manifest.attrs["fold_reduction_rule"]
+
+
+def test_prefix_manifest_supports_multiple_historical_prefixes():
+    manifest = create_prefix_manifest(
+        total_k_values=[11],
+        prefix_lengths=[3, 5],
+        n_prefixes=10,
+        seed=20260901,
+        historical_prefix=["ATG", "ACATG"],
+    )
+    assert set(manifest["total_k"]) == {11}
+    assert set(manifest["prefix_length"]) == {3, 5}
+    assert set(manifest["suffix_length"]) == {6, 8}
+    assert {"ATG", "ACATG"}.issubset(set(manifest["prefix"]))
+    for length, expected_suffix in ((3, 8), (5, 6)):
+        subset = manifest[manifest["prefix_length"] == length]
+        assert set(subset["suffix_length"]) == {expected_suffix}
+        seeded_count = subset["prefix_source"].isin(["seeded", "seeded_and_historical"]).sum()
+        assert seeded_count == 10
+    assert manifest["prefix"].is_unique
