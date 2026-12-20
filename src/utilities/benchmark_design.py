@@ -297,6 +297,23 @@ def _validate_prefix(prefix: str) -> str:
     return prefix
 
 
+def _normalize_historical_prefixes(
+    historical_prefix: str | Sequence[str] | None,
+) -> list[str]:
+    if historical_prefix is None:
+        return []
+    if isinstance(historical_prefix, str):
+        return [_validate_prefix(historical_prefix)]
+    if isinstance(historical_prefix, Iterable):
+        prefixes: list[str] = []
+        for item in historical_prefix:
+            normalized = _validate_prefix(item)
+            if normalized not in prefixes:
+                prefixes.append(normalized)
+        return prefixes
+    raise ValueError("historical_prefix must be a DNA string, a sequence of DNA strings, or None")
+
+
 def generate_prefixes(
     prefix_length: int,
     n_prefixes: int,
@@ -338,7 +355,7 @@ def validate_experiment_matrix(
     total_k_values: Sequence[int],
     prefix_lengths: Sequence[int],
     n_prefixes: int = 10,
-    historical_prefix: str | None = None,
+    historical_prefix: str | Sequence[str] | None = None,
 ) -> bool:
     """Validate total k-mer and prefix lengths before feature extraction."""
 
@@ -365,8 +382,7 @@ def validate_experiment_matrix(
             raise ValueError(
                 f"requested sample exceeds the number of unique prefixes for length {prefix_length}"
             )
-    if historical_prefix is not None:
-        historical = _validate_prefix(historical_prefix)
+    for historical in _normalize_historical_prefixes(historical_prefix):
         if len(historical) == 0 or len(historical) >= min(map(int, totals)):
             raise ValueError("historical prefix must be shorter than total_k")
     return True
@@ -377,7 +393,7 @@ def create_prefix_manifest(
     prefix_lengths: Sequence[int],
     n_prefixes: int = 10,
     seed: int = 0,
-    historical_prefix: str | None = None,
+    historical_prefix: str | Sequence[str] | None = None,
     output_path: str | Path | None = None,
     dataset: str | None = None,
 ) -> pd.DataFrame:
@@ -386,13 +402,15 @@ def create_prefix_manifest(
     validate_experiment_matrix(total_k_values, prefix_lengths, n_prefixes, historical_prefix)
     totals = [int(k) for k in total_k_values]
     lengths = [int(p) for p in prefix_lengths]
-    historical_length = None if historical_prefix is None else len(_validate_prefix(historical_prefix))
+    historical_prefixes = _normalize_historical_prefixes(historical_prefix)
     # A historical condition is useful even when a caller's random grid did
     # not include its length.  It remains an explicit, non-random row.
-    if historical_length and historical_length not in lengths:
-        if any(historical_length >= k for k in totals):
-            raise ValueError("historical prefix must be shorter than every total_k value")
-        lengths.append(historical_length)
+    for historical in historical_prefixes:
+        historical_length = len(historical)
+        if historical_length not in lengths:
+            if any(historical_length >= k for k in totals):
+                raise ValueError("historical prefix must be shorter than every total_k value")
+            lengths.append(historical_length)
 
     rows: list[dict[str, Any]] = []
     for prefix_length in lengths:
@@ -403,13 +421,13 @@ def create_prefix_manifest(
             random_prefixes = generate_prefixes(prefix_length, n_prefixes, seed)
             prefixes = random_prefixes
             sources = ["seeded"] * len(prefixes)
-            if historical_prefix is not None and len(historical_prefix) == prefix_length:
-                historical = _validate_prefix(historical_prefix)
-                if historical not in prefixes:
-                    prefixes.append(historical)
-                    sources.append("historical")
-                else:
-                    sources[prefixes.index(historical)] = "seeded_and_historical"
+            for historical in historical_prefixes:
+                if len(historical) == prefix_length:
+                    if historical not in prefixes:
+                        prefixes.append(historical)
+                        sources.append("historical")
+                    else:
+                        sources[prefixes.index(historical)] = "seeded_and_historical"
         for total_k in totals:
             for prefix, source in zip(prefixes, sources):
                 rows.append(
